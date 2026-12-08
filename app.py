@@ -13,9 +13,12 @@ from structured import render_recipe
 from nutrition import analyze, check_targets, LABELS, goal_penalty
 from nutrition_catalog import catalog_status, nutrition_context, retry_catalog, INDEX, ARCHIVE
 from planner import plan_meals, combined_shopping, rescued_items, MAX_DAYS, MAX_MEALS, MEAL_ORDER
+from insights import URGENCY, timeline_rows, rescued_from, waste_summary, nutrition_label_html, NUTRITION_CSS
+import altair as alt
 
 st.set_page_config(page_title='MealPlanGPT',page_icon='🍲',layout='wide')
 apply_styles()
+st.markdown(NUTRITION_CSS,unsafe_allow_html=True)
 metrics = st.container()
 def read_setting(name, default=''):
     # Never print secret values or raw exceptions, which may contain secrets.
@@ -52,7 +55,7 @@ key, key_status = read_setting('OPENAI_API_KEY')
 model, _ = read_setting('OPENAI_MODEL', 'gpt-4.1-mini')
 print('MealPlanGPT startup diagnostic: OpenAI API key detected:', bool(key),
       '|', key_status, flush=True)
-for name,value in {'inventory':[], 'messages':[], 'cooked':[], 'last_recipe':'', 'refs':[], 'editor_version':0,'detected':[], 'recipe_count':0,'cookbook':[], 'include_book':True,'last_structured':None,'last_nutrition':None,'last_cooked':False,'used_titles':[],'last_report':[],'meal_plan':None}.items():
+for name,value in {'inventory':[], 'messages':[], 'cooked':[], 'last_recipe':'', 'refs':[], 'editor_version':0,'detected':[], 'recipe_count':0,'cookbook':[], 'include_book':True,'last_structured':None,'last_nutrition':None,'last_cooked':False,'used_titles':[],'last_report':[],'meal_plan':None,'rescued_log':[],'last_rescued':[]}.items():
     if name not in st.session_state: st.session_state[name]=value
 @st.cache_resource(show_spinner=False)
 def corpus(): return load_recipes()
@@ -112,7 +115,7 @@ with st.sidebar:
     st.caption('Dates are planning signals, not proof of food safety. Check storage and condition independently.')
     if st.button('Reset session'):
         for n in ['inventory','messages','cooked','last_recipe','refs','detected']: st.session_state[n]=[] if n!='last_recipe' else ''
-        st.session_state.recipe_count=0; st.session_state.last_structured=None; st.session_state.last_nutrition=None; st.session_state.last_cooked=False; st.session_state.used_titles=[]; st.session_state.last_report=[]; st.session_state.meal_plan=None; st.session_state.editor_version+=1; st.rerun()
+        st.session_state.recipe_count=0; st.session_state.last_structured=None; st.session_state.last_nutrition=None; st.session_state.last_cooked=False; st.session_state.used_titles=[]; st.session_state.last_report=[]; st.session_state.meal_plan=None; st.session_state.rescued_log=[]; st.session_state.last_rescued=[]; st.session_state.editor_version+=1; st.rerun()
     st.caption('Nutrition goals are included in AI generation requests. Nutrition retrieval is local; only selected nutrient records and recipe context are sent to OpenAI.')
     st.caption('Photos and pantry/chat context are sent to the configured AI provider when you request analysis. Avoid personal information. History and cookbook are session-only unless you export your cookbook. Saved recipes may be sent to the AI when cookbook context is enabled.')
 kitchen, recipes, plan_tab, assistant, book_tab = st.tabs(['My Kitchen','Recipe Generator','Meal Plan','AI Cooking Assistant','Your Cookbook'])
@@ -166,12 +169,48 @@ with kitchen:
     groups=[('Past date',[(n,-1) for n in expired],'red'),('Use soon (0–2 days)',[(n,d) for n,d in pantry.items() if d is not None and d<=2],'red'),('Coming up (3–7 days)',[(n,d) for n,d in pantry.items() if d is not None and 3<=d<=7],'orange'),('Later (8+ days)',[(n,d) for n,d in pantry.items() if d is not None and d>=8],'green'),('Unknown date',[(n,d) for n,d in pantry.items() if d is None],'gray')]
     cols=st.columns(3)
     cols[0].metric('Use soon',len(groups[1][1])); cols[1].metric('Past date',len(expired)); cols[2].metric('Unknown dates',len(groups[4][1]))
-    for title,items,color in groups:
-        if items:
-            with st.container(border=True):
-                st.markdown(f'**:{color}[{title}]**')
-                for n,d in sorted(items,key=lambda x:x[1] if x[1] is not None else 0):
-                    left,right=st.columns([3,2]); left.text(n); right.write('Past date' if d==-1 else 'Unknown' if d is None else 'Today' if d==0 else f'{d} days left')
+    timeline=timeline_rows(inventory,date.today())
+    if timeline:
+        today=date.today(); window=21  # keep the near term readable; later items pin to the right edge
+        first=min(today,min(date.fromisoformat(r['Expiration']) for r in timeline))
+        last=min(max(today,max(date.fromisoformat(r['Expiration']) for r in timeline)),today+timedelta(days=window))
+        for r in timeline:
+            real=date.fromisoformat(r['Expiration']); r['Shown']=min(real,last).isoformat()
+            if real>last: r['Label']+=' ›'
+            r['Today']=today.isoformat(); r['DateText']=real.strftime('%a %b %d, %Y')
+        tl=pd.DataFrame(timeline)
+        span=(last-first).days
+        lo=first-timedelta(days=1); hi=last+timedelta(days=max(3,round(span*0.3)))  # room for the right-hand labels
+        present=[u for u in URGENCY if u[1] in set(tl['Status'])]
+        y=alt.Y('Ingredient:N',sort=list(dict.fromkeys(tl['Ingredient'])),title=None,axis=alt.Axis(ticks=False,domain=False,labelLimit=180,labelFontSize=13,labelColor='#512C20',labelOverlap=False))
+        x=alt.X('Shown:T',title=None,scale=alt.Scale(type='utc',domain=[lo.isoformat(),hi.isoformat()]),axis=alt.Axis(format='%b %d',tickCount=7,grid=True,gridColor='#EBD8C7',domainColor='#D8B59A',labelColor='#765448'))
+        tip=[alt.Tooltip('Ingredient:N'),alt.Tooltip('DateText:N',title='Date'),alt.Tooltip('Label:N',title='Time left'),alt.Tooltip('Amount:N')]
+        base=alt.Chart(tl).encode(y=y)
+        stems=base.mark_rule(strokeWidth=2,color='#D8B59A').encode(x=x,x2='Today:T')
+        dots=base.mark_circle(size=150,opacity=1,stroke='#FFF5E8',strokeWidth=2).encode(x=x,color=alt.Color('Status:N',scale=alt.Scale(domain=[u[1] for u in present],range=[u[2] for u in present]),legend=alt.Legend(orient='top',title=None,labelColor='#512C20',labelFontSize=12)),tooltip=tip)
+        labels=base.mark_text(align='left',dx=11,fontSize=12,color='#512C20').encode(x=x,text='Label:N',tooltip=tip)
+        mark=pd.DataFrame({'d':[today.isoformat()],'t':['Today']})
+        today_rule=alt.Chart(mark).mark_rule(strokeDash=[4,3],color='#512C20',strokeWidth=1.5).encode(x=alt.X('d:T',scale=alt.Scale(type='utc')))
+        today_text=alt.Chart(mark).mark_text(align='left',dx=4,dy=-8,fontSize=11,fontWeight='bold',color='#512C20').encode(x=alt.X('d:T',scale=alt.Scale(type='utc')),y=alt.value(0),text='t:N')
+        chart=(stems+today_rule+dots+labels+today_text).properties(height=alt.Step(34)).configure_view(stroke=None).configure(background='transparent')
+        st.altair_chart(chart,use_container_width=True)
+        if any(r['Label'].endswith('›') for r in timeline): st.caption(f'› means the date is more than {window} days away, so the dot is pinned to the right edge. Hover a dot for its exact date.')
+        if groups[4][1]: st.caption('Not shown (no date entered): '+', '.join(n for n,_ in groups[4][1]))
+    with st.expander('List view'):
+        for title,items,color in groups:
+            if items:
+                with st.container(border=True):
+                    st.markdown(f'**:{color}[{title}]**')
+                    for n,d in sorted(items,key=lambda x:x[1] if x[1] is not None else 0):
+                        left,right=st.columns([3,2]); left.text(n); right.write('Past date' if d==-1 else 'Unknown' if d is None else 'Today' if d==0 else f'{d} days left')
+    log=st.session_state.rescued_log
+    if log:
+        summary=waste_summary(log)
+        with st.container(border=True):
+            st.markdown('**Saved from waste this session**')
+            measured=f" · {summary['grams']/1000:.2f} kg measured" if summary['grams']>=1000 else f" · {summary['grams']:.0f} g measured" if summary['grams'] else ''
+            st.caption(f"{summary['items']} soon-to-expire item(s) cooked before their date{measured}. Counted when you mark a recipe as cooked.")
+            st.dataframe(pd.DataFrame([{'Cooked':x['date'],'Ingredient':x['Ingredient'],'Amount':'unknown' if x['grams'] is None else f"{x['grams']:g} g",'Days left':x['days_left'],'Recipe':x['recipe']} for x in reversed(log)]),hide_index=True,use_container_width=True)
     with st.expander('Keep your pantry'):
         st.caption('Export your inventory before leaving. Import replaces the current pantry only after confirmation.')
         st.download_button('Download pantry (JSON)',export_pantry(inventory),'mealplangpt-pantry.json','application/json')
@@ -200,7 +239,7 @@ def save_controls(text, prefix, structured_recipe=None):
 def saved_context():
     return context(st.session_state.cookbook) if st.session_state.get('include_book',False) else []
 
-def nutrition_panel(result, rules, prefix):
+def nutrition_panel(result, rules, prefix, servings=None):
     if result is None:
         st.info('Nutrition not calculated. Use Calculate nutrition to retrieve local food records.')
         if rules: st.warning('Selected nutrition targets are unverified.')
@@ -208,27 +247,16 @@ def nutrition_panel(result, rules, prefix):
     values=result['per_serving']
     partial=result.get('known_subtotal',{})
     missing=result.get('missing_by_nutrient',{})
-    def shown(n):
-        v=values.get(n)
-        fmt='.0f' if n=='calories' else '.1f'
-        if v is not None: return format(v,fmt)
-        v=partial.get(n)
-        return '—' if v is None else format(v,fmt)+' (partial)'
-    st.markdown('**Estimated nutrition · per serving**')
-    cols=st.columns(4)
-    for c,n in zip(cols,['calories','protein','carbs','fat']):
-        c.metric(LABELS[n],shown(n))
-    st.caption(' · '.join(f"{LABELS[n]}: {shown(n)}" for n in ['fiber','sugar','sodium']))
+    checks=check_targets(result,rules)
+    st.markdown(nutrition_label_html(result,checks,servings or 1),unsafe_allow_html=True)
     if any(values.get(n) is None for n in LABELS):
         st.warning('Incomplete nutrition data. Partial values are subtotals from available records, not full recipe totals. Missing values are not counted as zero. Affected goals cannot be verified.')
         for n,names in missing.items():
             if names: st.caption(f"{LABELS[n]} missing: {', '.join(dict.fromkeys(names))}")
-    checks=check_targets(result,rules)
     if checks:
         statuses={c['Status'] for c in checks}
         if statuses=={'Meets'}: st.success('All selected targets met by the available estimates.')
         else: st.warning('Not all selected nutrition targets are met or verifiable. Review or regenerate before relying on this meal.')
-        st.dataframe(pd.DataFrame(checks),hide_index=True,use_container_width=True)
     if st.checkbox('Show local USDA ingredient matches and coverage',key='nutrition_sources_'+prefix):
         st.caption('Automatic generic food matches are estimates, not laboratory measurements or allergy verification. Review food descriptions and raw/cooked state. Missing nutrients are never treated as zero.')
         for a in result['sources']:
@@ -350,6 +378,7 @@ with plan_tab:
                             text=render_recipe(r,m['report'])
                             with st.expander('View recipe'):
                                 st.markdown(text)
+                                if m['nutrition'] is not None: nutrition_panel(m['nutrition'],targets,f'plan_{idx}',r['servings'])
                             save_controls(text,f'plan_{idx}',r)
             with st.container(border=True):
                 st.subheader('Combined shopping list')
@@ -377,7 +406,7 @@ with recipe_slot:
             recipe_heading()
             st.markdown(st.session_state.last_recipe)
         save_controls(st.session_state.last_recipe,'latest',st.session_state.last_structured)
-        nutrition_panel(st.session_state.last_nutrition,targets,'latest')
+        nutrition_panel(st.session_state.last_nutrition,targets,'latest',(st.session_state.last_structured or {}).get('servings'))
         with st.container(border=True):
             st.subheader('Your Shopping List')
             st.caption('Buy only what you need. Review the AI-suggested items and assumed staples before shopping.')
@@ -412,9 +441,13 @@ with recipe_slot:
             if st.checkbox('Confirm I cooked the full recipe and want to deduct available measured ingredients',key='deduct_latest_'+rid):
                 if st.button('Mark latest recipe as cooked'):
                     ledger, report=allocate(st.session_state.inventory,st.session_state.last_structured,date.today())
+                    saved=rescued_from(st.session_state.inventory,report,date.today(),st.session_state.last_structured['title'])
+                    st.session_state.rescued_log+=saved; st.session_state.last_rescued=saved
                     st.session_state.inventory=ledger; st.session_state.editor_version+=1; st.session_state.last_cooked=True
                     st.session_state.cooked.append(st.session_state.last_recipe); st.rerun()
-        elif st.session_state.last_cooked: st.success('Cooked · measured pantry quantities updated. Unknown quantities were not deducted.')
+        elif st.session_state.last_cooked:
+            st.success('Cooked · measured pantry quantities updated. Unknown quantities were not deducted.')
+            if st.session_state.last_rescued: st.success('Saved from waste: '+', '.join(x['Ingredient'] for x in st.session_state.last_rescued)+' (used before the date). See the running total in My Kitchen.')
     else:
         st.info('Add ingredients in My Kitchen, then generate your first meal here.')
     if st.session_state.refs:
@@ -451,7 +484,7 @@ with book_tab:
                     if r.get('structured'):
                         if st.button('Calculate nutrition',key='book_nut_'+rid):
                             st.session_state['book_nut_result_'+rid]=analyze(r['structured'])
-                        if 'book_nut_result_'+rid in st.session_state: nutrition_panel(st.session_state['book_nut_result_'+rid],targets,'book_'+rid)
+                        if 'book_nut_result_'+rid in st.session_state: nutrition_panel(st.session_state['book_nut_result_'+rid],targets,'book_'+rid,r['structured']['servings'])
                     with st.form('edit_'+rid):
                         title=st.text_input('Recipe name',value=r['title'],max_chars=150)
                         notes=st.text_area('Personal cooking notes',value=r['notes'],max_chars=4000)
@@ -479,8 +512,9 @@ with book_tab:
             except (ValueError,TypeError,UnicodeError) as e: st.error(str(e))
         st.caption('Made with love, not waste.')
 with metrics:
-    m1,m2,m3=st.columns(3)
+    m1,m2,m3,m4=st.columns(4)
     m1.metric('Available ingredients',len(pantry))
     m2.metric('Expiring soon (0–2 days)',sum(d is not None and 0<=d<=2 for d in pantry.values()))
-    m3.metric('AI meal / chat responses',st.session_state.recipe_count)
+    m3.metric('Saved from waste',len(st.session_state.rescued_log),help='Soon-to-expire items used in recipes you marked as cooked this session.')
+    m4.metric('AI meal / chat responses',st.session_state.recipe_count)
 st.markdown('<div class="meal-footer">MealPlanGPT · MIS 556 · Group 11 · Powered by RecipeNLG and AI</div>',unsafe_allow_html=True)
